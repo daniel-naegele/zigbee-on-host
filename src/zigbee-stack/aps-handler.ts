@@ -1,6 +1,7 @@
 import { logger } from "../utils/logger.js";
 import {
     decodeMACCapabilities,
+    encodeMACFrame,
     encodeMACFrameZigbee,
     MACFrameAddressMode,
     MACFrameType,
@@ -1005,13 +1006,102 @@ export class APSHandler {
     }
 
     /**
+     * 07-5356-19 (Zigbee Smart Energy) Annex B (Inter-PAN transmission), as used by 13-0402 (BDB) #8 (Touchlink)
+     *
+     * Send an inter-PAN frame (stub NWK & APS headers, no security).
+     * Throws if could not send.
+     *
+     * SPEC COMPLIANCE NOTES:
+     * - ✅ MAC: no PAN ID compression, destination PAN 0xffff, source PAN + extended source address of the sender
+     * - ✅ MAC: broadcast to 0xffff, or unicast to extended address with MAC ACK request
+     * - ✅ Stub NWK header (frame control only) & stub APS header (frame control, cluster, profile)
+     * - ⚠️  Group delivery mode not supported (unused by Touchlink)
+     * DEVICE SCOPE: Coordinator, routers (N/A), end devices (N/A)
+     *
+     * @param finalPayload Encoded APS payload
+     * @param clusterId Cluster identifier
+     * @param profileId Profile identifier
+     * @param dest64 Destination IEEE, if undefined, broadcast
+     */
+    public async sendInterPAN(finalPayload: Buffer, clusterId: number, profileId: number, dest64: bigint | undefined): Promise<void> {
+        const macSeqNum = this.#macHandler.nextSeqNum();
+
+        logger.debug(() => `===> APS INTERPAN[seqNum=${macSeqNum} dst64=${dest64} profileId=${profileId} clusterId=${clusterId}]`, NS);
+
+        const apsFrame = encodeZigbeeAPSFrame(
+            {
+                frameControl: {
+                    frameType: ZigbeeAPSFrameType.INTERPAN,
+                    deliveryMode: dest64 === undefined ? ZigbeeAPSDeliveryMode.BCAST : ZigbeeAPSDeliveryMode.UNICAST,
+                    ackFormat: false,
+                    security: false,
+                    ackRequest: false,
+                    extendedHeader: false,
+                },
+                clusterId,
+                profileId,
+            },
+            finalPayload,
+        );
+        const nwkFrame = encodeZigbeeNWKFrame(
+            {
+                frameControl: {
+                    frameType: ZigbeeNWKFrameType.INTERPAN,
+                    protocolVersion: ZigbeeNWKConsts.VERSION_2007,
+                    discoverRoute: ZigbeeNWKRouteDiscovery.SUPPRESS,
+                    multicast: false,
+                    security: false,
+                    sourceRoute: false,
+                    extendedDestination: false,
+                    extendedSource: false,
+                    endDeviceInitiator: false,
+                },
+            },
+            apsFrame,
+        );
+        const macFrame = encodeMACFrame(
+            {
+                frameControl: {
+                    frameType: MACFrameType.DATA,
+                    securityEnabled: false,
+                    framePending: false,
+                    ackRequest: dest64 !== undefined,
+                    panIdCompression: false,
+                    seqNumSuppress: false,
+                    iePresent: false,
+                    destAddrMode: dest64 === undefined ? MACFrameAddressMode.SHORT : MACFrameAddressMode.EXT,
+                    frameVersion: MACFrameVersion.V2003,
+                    sourceAddrMode: MACFrameAddressMode.EXT,
+                },
+                sequenceNumber: macSeqNum,
+                destinationPANId: ZigbeeMACConsts.BCAST_PAN,
+                destination16: dest64 === undefined ? ZigbeeMACConsts.BCAST_ADDR : undefined,
+                destination64: dest64,
+                sourcePANId: this.#context.netParams.panId,
+                source64: this.#context.netParams.eui64,
+                fcs: 0,
+            },
+            nwkFrame,
+        );
+
+        // no dest given to MAC handler, target is not part of the network
+        const result = await this.#macHandler.sendFrameDirect(macSeqNum, macFrame, undefined, undefined);
+
+        if (!result) {
+            logger.error(`=x=> APS INTERPAN[seqNum=${macSeqNum} dst64=${dest64}] Failed to send`, NS);
+
+            throw new Error("Failed to send");
+        }
+    }
+
+    /**
      * 05-3474-23 #4.4 (APS layer processing)
      *
      * SPEC COMPLIANCE NOTES:
      * - ✅ Handles DATA, ACK, INTERPAN frame types per spec definitions
      * - ✅ Performs duplicate rejection using APS counter + source addressing
      * - ✅ Performs fragmentation reassembly and forwards completed payloads upward
-     * - ⚠️  INTERPAN frames not supported (throws) - spec optional for coordinators
+     * - ✅ INTERPAN frames forwarded upward with MAC extended source as sender (stub NWK header has no addressing)
      * - ⚠️  Fragment reassembly lacks payload size guard (tracked via CONFIG_APS_FRAGMENT_REASSEMBLY_TIMEOUT_MS)
      * DEVICE SCOPE: Coordinator, routers (N/A), end devices (N/A)
      */
@@ -1110,9 +1200,12 @@ export class APSHandler {
                     }
                 }
 
+                // INTERPAN: stub NWK header has no addressing, sender identified by MAC extended source
+                const source64 = apsHeader.frameControl.frameType === ZigbeeAPSFrameType.INTERPAN ? macHeader.source64 : nwkHeader.source64;
+
                 setImmediate(() => {
                     // TODO: always lookup source64 if undef?
-                    this.#callbacks.onFrame(nwkHeader.source16, nwkHeader.source64, apsHeader, data, lqa);
+                    this.#callbacks.onFrame(nwkHeader.source16, source64, apsHeader, data, lqa);
                 });
 
                 break;

@@ -26,7 +26,7 @@ const NS = "frame-handler";
  * - ✅ Validates PAN ID and destination addressing before NWK processing
  * - ✅ Routes Green Power (GP) frames per Zigbee GP spec (14-0563-19) when protocol version indicates GP
  * - ✅ Applies duplicate checks via respective handlers (MAC/NWK/APS/GP)
- * - ⚠️  INTERPAN frame type not supported (throws) - optional for coordinator
+ * - ✅ Routes INTERPAN frames (stub NWK/APS headers, e.g. Touchlink) to APS handler, identified by MAC extended source
  * - ⚠️  Beacon/Other MAC frame types ignored (logged at debug level)
  * DEVICE SCOPE: Centralized trust center
  */
@@ -193,7 +193,17 @@ export async function processFrame(
                 // Delegate NWK command processing to NWK handler
                 await nwkHandler.processCommand(nwkPayload, macHeader, nwkHeader);
             } else if (nwkFCF.frameType === ZigbeeNWKFrameType.INTERPAN) {
-                throw new Error("INTERPAN not supported");
+                const [apsFCF, apsFCFOutOffset] = decodeZigbeeAPSFrameControl(nwkPayload, 0);
+
+                if (apsFCF.frameType !== ZigbeeAPSFrameType.INTERPAN || apsFCF.security || macHeader.source64 === undefined) {
+                    logger.debug(() => `<-~- APS Ignoring invalid INTERPAN frame macSrc=${macHeader.source16}:${macHeader.source64}`, NS);
+                    return;
+                }
+
+                const [apsHeader, apsHOutOffset] = decodeZigbeeAPSHeader(nwkPayload, apsFCFOutOffset, apsFCF);
+                const apsPayload = decodeZigbeeAPSPayload(nwkPayload, apsHOutOffset, undefined, undefined, apsFCF, apsHeader);
+
+                await apsHandler.processFrame(apsPayload, macHeader, nwkHeader, apsHeader, sourceLQA);
             }
         }
     }

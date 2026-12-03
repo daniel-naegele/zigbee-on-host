@@ -461,19 +461,66 @@ describe("Frame handler", () => {
         expect(nwkHandlerMock.processCommand).toHaveBeenCalledWith(nwkPayload, header, nwkHeader);
     });
 
-    it("rejects unsupported INTERPAN frames", async () => {
-        const fcf = createMACFrameControl(macModule.MACFrameType.DATA, macModule.MACFrameAddressMode.SHORT, macModule.MACFrameAddressMode.SHORT);
-        const header = buildMacHeader(fcf);
+    it("delegates INTERPAN frames to the APS handler", async () => {
+        const fcf = createMACFrameControl(macModule.MACFrameType.DATA, macModule.MACFrameAddressMode.EXT, macModule.MACFrameAddressMode.EXT);
+        const header = buildMacHeader(fcf, {
+            destinationPANId: 0xffff,
+            destination16: undefined,
+            destination64: 0x00124b0012345678n,
+            sourcePANId: 0x4321,
+            source16: undefined,
+            source64: 0x0017880100aabbccn,
+        });
         mockMACDecoding(fcf, header, Buffer.from([0x08]));
 
         const nwkFCF = buildNWKFrameControl({ frameType: nwkModule.ZigbeeNWKFrameType.INTERPAN });
-        const nwkHeader = buildNWKHeader(nwkFCF);
+        const nwkHeader: ZigbeeNWKHeader = { frameControl: nwkFCF };
         const nwkPayload = Buffer.from([0x06]);
         mockNWKDecoding(nwkFCF, nwkHeader, nwkPayload);
 
-        await expect(processFrame(Buffer.from([0x08]), context, macHandler, nwkHandler, nwkGPHandler, apsHandler)).rejects.toThrow(
-            "INTERPAN not supported",
-        );
+        const apsFCF = buildAPSFrameControl({ frameType: apsModule.ZigbeeAPSFrameType.INTERPAN });
+        const apsHeader = buildAPSHeader(apsFCF, {
+            destEndpoint: undefined,
+            clusterId: 0x1000,
+            profileId: ZigbeeConsts.TOUCHLINK_PROFILE_ID,
+            sourceEndpoint: undefined,
+            counter: undefined,
+        });
+        const apsPayload = Buffer.from([0x19, 0x00, 0x01]);
+        mockAPSDecoding(apsFCF, apsHeader, apsPayload);
+
+        await processFrame(Buffer.from([0x08]), context, macHandler, nwkHandler, nwkGPHandler, apsHandler);
+
+        expect(apsHandlerMock.sendACK).not.toHaveBeenCalled();
+        expect(apsHandlerMock.isDuplicateFrame).not.toHaveBeenCalled();
+        expect(apsHandlerMock.processFrame).toHaveBeenCalledWith(apsPayload, header, nwkHeader, apsHeader, 0x60);
+    });
+
+    it("ignores INTERPAN frames with invalid APS frame type, APS security, or without MAC extended source", async () => {
+        const fcf = createMACFrameControl(macModule.MACFrameType.DATA, macModule.MACFrameAddressMode.SHORT, macModule.MACFrameAddressMode.SHORT);
+        const header = buildMacHeader(fcf, { destinationPANId: 0xffff, destination16: 0xffff });
+        mockMACDecoding(fcf, header, Buffer.from([0x08]));
+
+        const nwkFCF = buildNWKFrameControl({ frameType: nwkModule.ZigbeeNWKFrameType.INTERPAN });
+        mockNWKDecoding(nwkFCF, { frameControl: nwkFCF }, Buffer.from([0x06]));
+
+        const apsFCF = buildAPSFrameControl({ frameType: apsModule.ZigbeeAPSFrameType.INTERPAN });
+        mockAPSDecoding(apsFCF, buildAPSHeader(apsFCF), Buffer.from([0x05]));
+
+        // no MAC source64
+        await processFrame(Buffer.from([0x08]), context, macHandler, nwkHandler, nwkGPHandler, apsHandler);
+
+        header.source64 = 0x0017880100aabbccn;
+        apsFCF.security = true;
+
+        await processFrame(Buffer.from([0x08]), context, macHandler, nwkHandler, nwkGPHandler, apsHandler);
+
+        apsFCF.security = false;
+        apsFCF.frameType = apsModule.ZigbeeAPSFrameType.DATA;
+
+        await processFrame(Buffer.from([0x08]), context, macHandler, nwkHandler, nwkGPHandler, apsHandler);
+
+        expect(apsHandlerMock.processFrame).not.toHaveBeenCalled();
     });
 
     it("drops NWK frames when replay protection rejects the counter", async () => {

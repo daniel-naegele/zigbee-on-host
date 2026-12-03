@@ -18,6 +18,7 @@ import {
     writePropertyC,
     writePropertyc,
     writePropertyS,
+    writePropertyStreamRaw,
 } from "../../src/spinel/spinel.js";
 import { SpinelStatus } from "../../src/spinel/statuses.js";
 import { logger } from "../../src/utils/logger.js";
@@ -1621,6 +1622,57 @@ describe("OT RCP Driver", () => {
 
             expect(setPropertySpy).not.toHaveBeenCalled();
         });
+
+        it("sets and restores InterPAN channel for TX & RX", async () => {
+            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
+            const payload = Buffer.from([0xde, 0xad]);
+            const streamRawConfig = {
+                txChannel: 25,
+                ccaBackoffAttempts: 1,
+                ccaRetries: 4,
+                enableCSMACA: true,
+                headerUpdated: true,
+                reTx: false,
+                securityProcessed: true,
+                txDelay: 0,
+                txDelayBaseTime: 0,
+                rxChannelAfterTxDone: 25,
+            };
+
+            await driver.setChannelInterPAN(25);
+            await driver.sendStreamRaw(payload);
+
+            expect(setPropertySpy.mock.calls).toStrictEqual([
+                [writePropertyC(SpinelPropertyId.PHY_CHAN, 25)],
+                [writePropertyStreamRaw(payload, streamRawConfig)],
+            ]);
+
+            setPropertySpy.mockClear();
+
+            await driver.restoreChannelInterPAN();
+            await driver.sendStreamRaw(payload);
+
+            streamRawConfig.txChannel = A_CHANNEL;
+            streamRawConfig.rxChannelAfterTxDone = A_CHANNEL;
+
+            expect(setPropertySpy.mock.calls).toStrictEqual([
+                [writePropertyC(SpinelPropertyId.PHY_CHAN, A_CHANNEL)],
+                [writePropertyStreamRaw(payload, streamRawConfig)],
+            ]);
+        });
+
+        it("sends InterPAN through APS handler", async () => {
+            const sendInterPANSpy = vi.spyOn(driver.apsHandler, "sendInterPAN").mockResolvedValue();
+            const payload = Buffer.from([0x11, 0x00, 0x00]);
+
+            await driver.sendInterPAN(payload, ZigbeeConsts.TOUCHLINK_PROFILE_ID, 0x1000, undefined);
+            await driver.sendInterPAN(payload, ZigbeeConsts.TOUCHLINK_PROFILE_ID, 0x1000, 0x0017880100aabbccn);
+
+            expect(sendInterPANSpy.mock.calls).toStrictEqual([
+                [payload, 0x1000, ZigbeeConsts.TOUCHLINK_PROFILE_ID, undefined],
+                [payload, 0x1000, ZigbeeConsts.TOUCHLINK_PROFILE_ID, 0x0017880100aabbccn],
+            ]);
+        });
     });
 
     describe("NETDEF", () => {
@@ -1828,6 +1880,51 @@ describe("OT RCP Driver", () => {
                 },
                 Buffer.from([0x09, 0x50, 0x25, 0xaf, 0x00]),
                 0, // unknown device
+            );
+        });
+
+        it("receives INTERPAN frame (Touchlink scan response)", async () => {
+            const sendACKSpy = vi.spyOn(driver.apsHandler, "sendACK");
+            const zclPayload = Buffer.from("19000178563412000512100001020304", "hex");
+            const frame = Buffer.concat([
+                // MAC: DATA, ACK request, ext dst, ext src, no PAN ID compression | seqNum | dst PAN | dst64
+                Buffer.from("21cc42ffff", "hex"),
+                A_EUI64,
+                // src PAN | src64 | NWK stub INTERPAN | APS stub INTERPAN UNICAST | clusterId | profileId
+                Buffer.from("2143ccbbaa00018817000b000300105ec0", "hex"),
+                zclPayload,
+                Buffer.from([0x00, 0x00]), // FCS
+            ]);
+
+            driver.transport.emit("data", makeSpinelStreamRaw(1, frame));
+            await vi.runOnlyPendingTimersAsync();
+
+            expect(sendACKSpy).toHaveBeenCalledTimes(0);
+            expect(mockCallbacks.onFrame).toHaveBeenCalledWith(
+                undefined,
+                0x0017880100aabbccn,
+                {
+                    frameControl: {
+                        frameType: ZigbeeAPSFrameType.INTERPAN,
+                        deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+                        ackFormat: false,
+                        security: false,
+                        ackRequest: false,
+                        extendedHeader: false,
+                    },
+                    destEndpoint: undefined,
+                    group: undefined,
+                    clusterId: 0x1000,
+                    profileId: ZigbeeConsts.TOUCHLINK_PROFILE_ID,
+                    sourceEndpoint: undefined,
+                    counter: undefined,
+                    fragmentation: undefined,
+                    fragBlockNumber: undefined,
+                    fragACKBitfield: undefined,
+                    securityHeader: undefined,
+                },
+                zclPayload,
+                expect.any(Number),
             );
         });
 
