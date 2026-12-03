@@ -18,6 +18,7 @@ import {
     writePropertyC,
     writePropertyc,
     writePropertyS,
+    writePropertyStreamRaw,
 } from "../../src/spinel/spinel.js";
 import { SpinelStatus } from "../../src/spinel/statuses.js";
 import { logger } from "../../src/utils/logger.js";
@@ -1312,6 +1313,78 @@ describe("OT RCP Driver", () => {
             await vi.advanceTimersByTimeAsync(ZigbeeConsts.BCAST_TIME_WINDOW);
 
             expect(setPropertySpy).toHaveBeenCalledWith(writePropertyC(SpinelPropertyId.PHY_CHAN, 15));
+        });
+
+        it("moves stream raw TX channels along with broadcast NWK update request channel change", async () => {
+            vi.spyOn(driver.apsHandler, "sendData").mockResolvedValue(51);
+            vi.spyOn(driver.apsHandler, "nextZDOSeqNum").mockReturnValue(13);
+            vi.spyOn(driver.context, "savePeriodicState").mockResolvedValue();
+            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
+            const streamRawConfig = {
+                ccaBackoffAttempts: 1,
+                ccaRetries: 4,
+                enableCSMACA: true,
+                headerUpdated: true,
+                reTx: false,
+                securityProcessed: true,
+                txDelay: 0,
+                txDelayBaseTime: 0,
+            };
+            const frame = Buffer.from([0x01, 0x02, 0x03]);
+
+            const payload = Buffer.alloc(7);
+            payload.writeUInt32LE(2 ** 20, 1);
+            payload[5] = 0xfe;
+            payload[6] = 0x53;
+
+            await driver.sendZDO(payload, ZigbeeConsts.BCAST_DEFAULT, undefined, ZigbeeConsts.NWK_UPDATE_REQUEST);
+            // still on the current channel until the broadcast window has passed
+            await driver.sendStreamRaw(frame);
+
+            expect(setPropertySpy).toHaveBeenLastCalledWith(
+                writePropertyStreamRaw(frame, { ...streamRawConfig, txChannel: A_CHANNEL, rxChannelAfterTxDone: A_CHANNEL }),
+            );
+
+            await vi.advanceTimersByTimeAsync(ZigbeeConsts.BCAST_TIME_WINDOW);
+
+            expect(setPropertySpy).toHaveBeenCalledWith(writePropertyC(SpinelPropertyId.PHY_CHAN, 20));
+
+            await driver.sendStreamRaw(frame);
+
+            expect(setPropertySpy).toHaveBeenLastCalledWith(
+                writePropertyStreamRaw(frame, { ...streamRawConfig, txChannel: 20, rxChannelAfterTxDone: 20 }),
+            );
+        });
+
+        it("forms network with stream raw TX channels from saved channel", async () => {
+            await driver.context.loadState();
+            driver.context.netParams.channel = 20; // e.g. restored from a save after a channel change
+            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
+            vi.spyOn(driver, "getPHYTXPower").mockResolvedValue(10);
+            vi.spyOn(driver, "getPHYRSSI").mockResolvedValue(-90);
+            vi.spyOn(driver, "getPHYRXSensitivity").mockResolvedValue(-100);
+            vi.spyOn(driver, "getPHYCCAThreshold").mockResolvedValue(-75);
+            vi.spyOn(driver, "startStack").mockResolvedValue();
+            const frame = Buffer.from([0x01, 0x02, 0x03]);
+
+            await driver.formNetwork();
+            await driver.sendStreamRaw(frame);
+
+            expect(setPropertySpy).toHaveBeenCalledWith(writePropertyC(SpinelPropertyId.PHY_CHAN, 20));
+            expect(setPropertySpy).toHaveBeenLastCalledWith(
+                writePropertyStreamRaw(frame, {
+                    txChannel: 20,
+                    ccaBackoffAttempts: 1,
+                    ccaRetries: 4,
+                    enableCSMACA: true,
+                    headerUpdated: true,
+                    reTx: false,
+                    securityProcessed: true,
+                    txDelay: 0,
+                    txDelayBaseTime: 0,
+                    rxChannelAfterTxDone: 20,
+                }),
+            );
         });
 
         it("marks routes success and failure from MAC handler callbacks", async () => {
