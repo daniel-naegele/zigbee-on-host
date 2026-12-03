@@ -414,6 +414,19 @@ export class OTRCPDriver {
     }
 
     /**
+     * Move the radio to the given channel.
+     * The RCP takes the TX channel and the channel to go back to after TX from each STREAM_RAW frame,
+     * so those need to follow PHY_CHAN, otherwise frames keep going out on the previous channel.
+     * @param channel
+     */
+    async #setNetworkChannel(channel: number): Promise<void> {
+        await this.setProperty(writePropertyC(SpinelPropertyId.PHY_CHAN, channel));
+
+        this.#streamRawConfig.txChannel = channel;
+        this.#streamRawConfig.rxChannelAfterTxDone = channel;
+    }
+
+    /**
      * @returns [SPINEL_PROTOCOL_VERSION_THREAD_MAJOR, SPINEL_PROTOCOL_VERSION_THREAD_MINOR]
      */
     public async getProtocolVersion(): Promise<[major: number, minor: number]> {
@@ -614,7 +627,7 @@ export class OTRCPDriver {
 
         // TODO: sanity checks?
         await this.setProperty(writePropertyb(SpinelPropertyId.PHY_ENABLED, true));
-        await this.setProperty(writePropertyC(SpinelPropertyId.PHY_CHAN, this.context.netParams.channel));
+        await this.#setNetworkChannel(this.context.netParams.channel);
 
         // TODO: ?
         // try { await this.setPHYCCAThreshold(10); } catch (error) {}
@@ -854,7 +867,7 @@ export class OTRCPDriver {
             await this.context.savePeriodicState();
 
             this.#pendingChangeChannel = setTimeout(
-                this.setProperty.bind(this, writePropertyC(SpinelPropertyId.PHY_CHAN, this.context.netParams.channel)),
+                this.#setNetworkChannel.bind(this, this.context.netParams.channel),
                 ZigbeeConsts.BCAST_TIME_WINDOW,
             );
         }
