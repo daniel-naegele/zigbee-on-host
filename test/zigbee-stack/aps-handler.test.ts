@@ -234,6 +234,42 @@ describe("APS Handler", () => {
         });
     });
 
+    describe("APS Inter-PAN Sending", () => {
+        const zclPayload = Buffer.from([0x11, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x04, 0x12]);
+
+        it("should send inter-PAN broadcast", async () => {
+            await apsHandler.sendInterPAN(zclPayload, 0x1000, ZigbeeConsts.TOUCHLINK_PROFILE_ID, undefined);
+
+            expect(mockMACHandler.sendFrameDirect).toHaveBeenCalledWith(1, expect.any(Buffer), undefined, undefined);
+            const frame = (mockMACCallbacks.onSendFrame as Mock).mock.calls[0][0] as Buffer;
+            // MAC: DATA, short dst, ext src, no PAN ID compression, no ACK request | seqNum | dst PAN | dst16 | src PAN | src64
+            // NWK stub: INTERPAN v2 | APS stub: INTERPAN BCAST | clusterId | profileId
+            expect(frame.subarray(0, -2)).toStrictEqual(
+                Buffer.concat([Buffer.from("01c801ffffffff621a78563412004b12000b000b00105ec0", "hex"), zclPayload]),
+            );
+        });
+
+        it("should send inter-PAN unicast", async () => {
+            await apsHandler.sendInterPAN(zclPayload, 0x1000, ZigbeeConsts.TOUCHLINK_PROFILE_ID, 0x0017880100aabbccn);
+
+            const frame = (mockMACCallbacks.onSendFrame as Mock).mock.calls[0][0] as Buffer;
+            // MAC: DATA, ext dst, ext src, no PAN ID compression, ACK request | seqNum | dst PAN | dst64 | src PAN | src64
+            // NWK stub: INTERPAN v2 | APS stub: INTERPAN UNICAST | clusterId | profileId
+            expect(frame.subarray(0, -2)).toStrictEqual(
+                Buffer.concat([Buffer.from("21cc01ffffccbbaa0001881700621a78563412004b12000b000300105ec0", "hex"), zclPayload]),
+            );
+        });
+
+        it("should throw when inter-PAN send fails", async () => {
+            (mockMACCallbacks.onSendFrame as Mock).mockRejectedValueOnce(new Error("Failed with status=NO_ACK", { cause: 99999 }));
+
+            await expect(apsHandler.sendInterPAN(zclPayload, 0x1000, ZigbeeConsts.TOUCHLINK_PROFILE_ID, 0x0017880100aabbccn)).rejects.toThrow(
+                "Failed to send",
+            );
+            expect(mockContext.macNoACKs.size).toStrictEqual(0);
+        });
+    });
+
     describe("APS Command Sending - Transport Key", () => {
         it("should send Transport Key TC command", async () => {
             const destination16 = 0x1234;
@@ -636,6 +672,37 @@ describe("APS Handler", () => {
             await new Promise((resolve) => setImmediate(resolve));
 
             expect(mockCallbacks.onFrame).toHaveBeenCalledWith(0x1234, 0x00124b0087654321n, apsHeader, apsPayload, lqa);
+        });
+
+        it("should emit frame event on APS inter-PAN frame with MAC source as sender", async () => {
+            const macHeader: MACHeader = {
+                destinationPANId: 0xffff,
+                destination64: 0x00124b0012345678n,
+                sourcePANId: 0x4321,
+                source64: 0x0017880100aabbccn,
+            } as MACHeader;
+            const nwkHeader: ZigbeeNWKHeader = {
+                frameControl: { frameType: 3 /* INTERPAN */ },
+            } as ZigbeeNWKHeader;
+            const apsHeader: ZigbeeAPSHeader = {
+                frameControl: {
+                    frameType: ZigbeeAPSFrameType.INTERPAN,
+                    deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+                    ackFormat: false,
+                    security: false,
+                    ackRequest: false,
+                    extendedHeader: false,
+                },
+                clusterId: 0x1000,
+                profileId: ZigbeeConsts.TOUCHLINK_PROFILE_ID,
+            };
+            const apsPayload = Buffer.from([0x19, 0x00, 0x01]);
+
+            await apsHandler.processFrame(apsPayload, macHeader, nwkHeader, apsHeader, 200);
+
+            await new Promise((resolve) => setImmediate(resolve));
+
+            expect(mockCallbacks.onFrame).toHaveBeenCalledWith(undefined, 0x0017880100aabbccn, apsHeader, apsPayload, 200);
         });
 
         it("should respond to ZDO requests for coordinator", async () => {

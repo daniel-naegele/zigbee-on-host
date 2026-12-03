@@ -977,5 +977,40 @@ export class OTRCPDriver {
         );
     }
 
+    /**
+     * Wraps Zigbee inter-PAN sending (e.g. Touchlink).
+     * Throws if could not send.
+     * @param payload
+     * @param profileId
+     * @param clusterId
+     * @param dest64 Destination IEEE, if undefined, broadcast
+     */
+    public async sendInterPAN(payload: Buffer, profileId: number, clusterId: number, dest64: bigint | undefined): Promise<void> {
+        await this.apsHandler.sendInterPAN(payload, clusterId, profileId, dest64);
+    }
+
+    // #endregion
+
+    // #region InterPAN
+
+    /**
+     * Move the radio (TX & RX) to the given channel for inter-PAN communication (e.g. Touchlink).
+     * Network traffic is not possible until `restoreChannelInterPAN` is called.
+     * @param channel
+     */
+    public async setChannelInterPAN(channel: number): Promise<void> {
+        await this.setProperty(writePropertyC(SpinelPropertyId.PHY_CHAN, channel));
+
+        this.#streamRawConfig.txChannel = channel;
+        this.#streamRawConfig.rxChannelAfterTxDone = channel;
+    }
+
+    /**
+     * Move the radio (TX & RX) back to the network channel.
+     */
+    public async restoreChannelInterPAN(): Promise<void> {
+        await this.setChannelInterPAN(this.context.netParams.channel);
+    }
+
     // #endregion
 }
